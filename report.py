@@ -14,13 +14,14 @@
 import copy, datetime, json, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
-from label_text import DEFAULT_KW, find_interactions, label_topics
+from label_text import DEFAULT_KW, condition_notes, find_interactions, label_topics
 from med_profile import _num, build_person, core_name, fetch_one
 from pill_identify import CALLS, identify_one, normalize
 
 SCOPE_NOTE = ["소아 용량 판정·체중 기반 용량 계산은 지원하지 않습니다 (허가 문서 문구와 링크만 제공)",
               "신장·간 수치에 따른 용량 조정은 지원하지 않습니다 (해당 환자 주의 문구만 제공)",
-              "영양제는 DUR 점검 대상이 아닙니다 (허가 문서에 같은 성분 문구가 있는지 일치 여부만 안내)"]
+              "영양제는 DUR 점검 대상이 아닙니다 (허가 문서에 같은 성분 문구가 있는지 일치 여부만 안내)",
+              "신장·간 외의 기저질환(통풍, 당뇨 등)은 입력한 병명 단어가 허가 문서의 금기·주의 문단에 적혀 있는지 문자열로 찾아 인용합니다. 찾지 못했다고 안전하다는 뜻은 아닙니다"]
 SYN = {"철": "철분", "헴철": "철분", "푸마르산철": "철분", "오메가3": "오메가", "오메가-3": "오메가", "비타민d": "비타민", "비타민c": "비타민",
        "비타민k": "비타민", "종합비타민": "비타민", "유산균": "프로바이오", "프로바이오틱스": "프로바이오", "은행": "은행잎", "마그네슘": "마그네슘"}
 
@@ -40,6 +41,22 @@ def _date(s):
 
 def _yn(v):
     return {"예": True, "아니오": False}.get(v)
+
+
+HEALTH_KEYS = ("pregnant", "breastfeeding", "conditions", "allergies")
+
+
+def normalize_agent(a: dict) -> dict:
+    """에이전트 A 출력에서 건강 정보를 읽는다. 새 형식 patient_health{pregnant, breastfeeding, conditions, allergies}가 있으면
+    그것을 우선하고, 없으면 예전의 최상위 키 4개를 그대로 쓴다(두 형식 모두 지원)."""
+    h = a.get("patient_health")
+    if not isinstance(h, dict):
+        return a
+    b = dict(a)
+    for k in HEALTH_KEYS:
+        if k in h:
+            b[k] = h[k]
+    return b
 
 
 def person_from_agent(a: dict, today: datetime.date):
@@ -146,6 +163,41 @@ _KIDNEY = ("신장", "신부전", "콩팥", "투석", "신증")
 _LIVER = ("간장", "간경", "간염", "간부전", "간기능", "간 기능", "간질환", "간 질환", "지방간", "간암")   # '간질'(뇌전증)과 겹치지 않게 구체적인 말만 쓴다
 
 
+# 병명 → 허가문서에서 함께 찾을 말. 여기에 없는 병명은 입력한 말 자체(끝의 '환자·질환·병' 제거)로 찾는다.
+COND_SYN = {"통풍": ["통풍", "고요산"], "당뇨": ["당뇨"], "고혈압": ["고혈압"], "저혈압": ["저혈압"], "녹내장": ["녹내장"],
+            "전립선": ["전립선", "전립샘", "배뇨"], "궤양": ["궤양"], "천식": ["천식", "기관지경련"], "심부전": ["심부전", "울혈"],
+            "뇌전증": ["뇌전증", "간질", "경련"], "경련": ["뇌전증", "간질", "경련"], "갑상선": ["갑상선"], "우울": ["우울"],
+            "빈혈": ["빈혈"], "골다공": ["골다공"], "협심증": ["협심증", "심근경색"], "심근경색": ["협심증", "심근경색"], "부정맥": ["부정맥"]}
+_COND_SUFFIX = ("환자", "질환", "병력", "병", "증")
+
+
+def condition_keywords(cond: str) -> list:
+    s = re.sub(r"\s+", "", cond or "")
+    for k, v in COND_SYN.items():
+        if k in s:
+            return v
+    for _ in range(3):
+        for suf in _COND_SUFFIX:
+            if s.endswith(suf) and len(s) > len(suf):
+                s = s[: -len(suf)]
+                break
+    return [s] if len(s) >= 2 else []
+
+
+def other_conditions(conditions: list) -> tuple:
+    """신장·간(주제로 따로 처리) 외의 질환 -> ({'질환:통풍': [찾을 말]}, [찾을 말을 못 만든 질환])"""
+    found, unchecked = {}, []
+    for c in conditions or []:
+        if any(k in c for k in _KIDNEY + _LIVER):
+            continue
+        kws = condition_keywords(c)
+        if kws:
+            found[f"질환:{c.strip()}"] = kws
+        else:
+            unchecked.append(c)
+    return found, unchecked
+
+
 def relevant_topics(person: dict, conditions: list) -> list:
     """사용자가 입력한 정보에 해당하는 허가문서 주제만 고른다(질환 체크 → 해당 주의사항만, 나머지는 생략).
     임신/수유/소아/고령자는 '모르는 경우'도 포함해서 놓치지 않게 한다. 질환은 입력된 경우에만 포함한다."""
@@ -175,6 +227,7 @@ def _timed(identify, deadline):
 def build_report(agent: dict, as_of=None, today=None, identify=identify_one, fetch=fetch_one, budget_s: float = 20.0) -> dict:
     today = today or datetime.date.today()
     as_of = as_of or today
+    agent = normalize_agent(agent)
     person, warnings = person_from_agent(agent, today)
     drugs = agent.get("drugs") or []
     meds_in = [d for d in drugs if d.get("category_guess") != "영양제"]
@@ -211,9 +264,17 @@ def build_report(agent: dict, as_of=None, today=None, identify=identify_one, fet
     entries, w = merge_registrations(entries)
     warnings += w
     shown = relevant_topics(person, agent.get("conditions") or [])
+    extra, cond_unchecked = other_conditions(agent.get("conditions") or [])
     for e in entries:
         e["course"] = course_of(e, as_of)
-        e["label_topics"] = label_topics(docs.get(e["item_seq"]), topics=shown)
+        lt = label_topics(docs.get(e["item_seq"]), topics=shown)
+        for key, kws in extra.items():
+            n = condition_notes(docs.get(e["item_seq"]), kws)
+            if n:
+                lt[key] = n
+        e["label_topics"] = lt
+    cond_no_hit = [k for k in extra if not any(k in e["label_topics"] for e in entries)]
+    shown = shown + list(extra)
 
     duplicates = find_duplicates2(entries)
     current = [e for e in entries if e["course"]["status"] in ("복용 중", "기간 불명")]
@@ -240,7 +301,7 @@ def build_report(agent: dict, as_of=None, today=None, identify=identify_one, fet
     report = {"person": person, "conditions_reported": agent.get("conditions") or [], "allergies_reported": agent.get("allergies") or [],
               "medications": entries, "unresolved": unresolved, "duplicates": duplicates, "polypharmacy": poly,
               "allergy_matches": allergy, "supplements": supplements, "supplement_label_notes": supp_notes,
-              "label_topics_shown": shown, "warnings": warnings, "scope_note": SCOPE_NOTE, "agent_notes": agent.get("notes") or []}
+              "label_topics_shown": shown, "conditions_not_found_in_labels": cond_no_hit, "conditions_unchecked": cond_unchecked, "warnings": warnings, "scope_note": SCOPE_NOTE, "agent_notes": agent.get("notes") or []}
     report["summary_text"] = make_summary(report, today)
     return report
 

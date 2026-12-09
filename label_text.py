@@ -79,6 +79,15 @@ def label_topics(xml: str, per_topic: int = 2, max_len: int = 260, topics=None) 
     return out
 
 
+def condition_notes(xml: str, keywords: list, per_term: int = 2, max_len: int = 260) -> list:
+    """사용자가 입력한 질환 단어(keywords)가 허가문서 문단에 적혀 있는지 문자열로 찾아 그대로 인용한다.
+    '투여하지 말 것(금기)' → '신중히 투여할 것' → 그 밖의 주의 순으로 앞에 둔다. 판정은 하지 않는다."""
+    hit = [(ti, t) for ti, t in paragraphs(xml) if not any(k in ti for k in _SKIP_ARTICLE) and any(k in t for k in keywords)]
+    rank = lambda ti: 0 if ("투여하지" in ti or "금기" in ti) else (1 if ("신중" in ti or "다음 환자" in ti) else 2)
+    hit.sort(key=lambda x: rank(x[0]))
+    return [{"article": ti, "text": t if len(t) <= max_len else t[:max_len] + "…"} for ti, t in hit[:per_term]]
+
+
 if __name__ == "__main__":
     from pill_identify import KEY, _get
     from med_profile import PERMIT_DETAIL

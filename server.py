@@ -50,8 +50,9 @@ def check_medications(agent_json: str, as_of: str = "") -> dict:
     """복약 안전 점검. 약 이름 식별 → 식약처 허가정보 조회 → 성분 중복·기간 겹침·다약제·알레르기 문자열 일치·허가문서 주의사항 인용을 한 번에 수행한다.
 
     agent_json: 에이전트 A(추출 에이전트)가 낸 JSON을 문자열 그대로 넣는다.
-                키: drugs[], patient_age, patient_birth_year, patient_sex, pregnant, breastfeeding,
-                    conditions[], allergies[], identity_conflict, notes[]
+                키: drugs[], patient_age, patient_birth_year, patient_sex, identity_conflict, notes[],
+                    patient_health{pregnant, breastfeeding, conditions[], allergies[]}
+                    (patient_health가 없으면 예전 형식의 최상위 pregnant/breastfeeding/conditions/allergies도 읽는다)
     as_of: 'YYYY-MM-DD' 형식의 기준일(생략하면 오늘). 복용 중/종료 판단과 다약제 계산에 쓴다.
     반환: person, medications, unresolved, duplicates, polypharmacy, allergy_matches, supplements,
           supplement_label_notes, label_topics_shown, warnings, scope_note, summary_text
