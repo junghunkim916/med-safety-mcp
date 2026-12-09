@@ -8,6 +8,11 @@
   DATA_GO_KR_KEY  공공데이터포털 Decoding 인증키 (Secret으로 등록)
   MCP_PORT        기본 8000 (Builder에서 8080은 사용 불가, PORT 이름은 예약어라 쓰지 않는다)
 """
+import re
+import time
+from datetime import datetime, timezone
+
+import requests
 import copy, json, os, traceback
 from functools import lru_cache
 
@@ -18,6 +23,10 @@ from med_profile import fetch_one
 from pill_identify import CALLS, KEY, identify_one
 
 mcp = FastMCP("med-safety", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8000")))
+DUR_URL = (
+    "https://apis.data.go.kr/1471000/DURPrdlstInfoService03/"
+    "getUsjntTabooInfoList03"
+)
 
 build_report = _report.build_report
 compact_report = _report.compact_report
@@ -86,6 +95,103 @@ def check_medications(agent_json: str, as_of: str = "") -> dict:
     except Exception as e:                        # 도구가 죽지 않고 이유를 돌려주게 한다
         traceback.print_exc()
         return {"error": f"점검 중 오류: {type(e).__name__}: {e}"}
+
+
+
+def _dur_rows(item_seq: str, deadline: float):
+    page = 1
+    seen = 0
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("DUR 조회 시간 초과")
+
+        response = requests.get(
+            DUR_URL,
+            params={
+                "serviceKey": KEY,
+                "itemSeq": item_seq,
+                "type": "json",
+                "pageNo": page,
+                "numOfRows": 100,
+            },
+            timeout=min(10, remaining),
+        )
+        response.raise_for_status()
+        data = response.json()
+        payload = data.get("response", data)
+        if str(payload["header"]["resultCode"]) not in {"00", "0"}:
+            raise ValueError("DUR API가 오류를 반환했습니다.")
+
+        body = payload["body"]
+        total = int(body["totalCount"])
+        if total == 0 and seen == 0:
+            return
+
+        rows = body.get("items")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("DUR 응답에 조회할 페이지가 누락됐습니다.")
+
+        for row in rows:
+            if str(row["ITEM_SEQ"]).strip() != item_seq:
+                raise ValueError("요청한 품목코드와 응답이 다릅니다.")
+            yield row
+
+        seen += len(rows)
+        if seen >= total:
+            return
+        page += 1
+
+
+@mcp.tool()
+def dur_check(item_seqs: list[str]) -> dict:
+    """확정된 의약품 품목코드 목록으로 식약처 DUR 병용금기 기록을 조회한다.
+
+    item_seqs: check_medications 결과 medications[].item_seq의 9자리 문자열 목록.
+    matches는 조건 문구 없는 일치, needs_review는 조건 문구가 있는 일치다.
+    unchecked에는 조회를 마치지 못한 품목코드가 들어간다.
+    """
+    codes = list(dict.fromkeys(code.strip() for code in item_seqs))
+    if any(not re.fullmatch(r"[0-9]{9}", code) for code in codes):
+        return {"status": "invalid_input", "error": "9자리 품목코드만 넣어 주세요."}
+    if len(codes) < 2:
+        return {"status": "insufficient_items", "matches": [], "needs_review": []}
+    if not KEY:
+        return {"status": "lookup_failed", "error": "DATA_GO_KR_KEY가 없습니다."}
+
+    code_set = set(codes)
+    findings = {}
+    unchecked = []
+    deadline = time.monotonic() + 22
+
+    for code in codes:
+        try:
+            for row in _dur_rows(code, deadline):
+                partner = str(row["MIXTURE_ITEM_SEQ"]).strip()
+                if partner == code or partner not in code_set:
+                    continue
+
+                pair = tuple(sorted((code, partner)))
+                reason = str(row.get("PROHBT_CONTENT") or "").strip()
+                date = str(row.get("NOTIFICATION_DATE") or "").strip()
+                condition = str(row.get("REMARK") or "").strip()
+                findings[(pair, reason, date, condition)] = {
+                    "item_seqs": list(pair),
+                    "reason": reason,
+                    "notification_date": date,
+                    "condition": condition,
+                }
+        except (requests.RequestException, TimeoutError, KeyError, TypeError, ValueError):
+            unchecked.append(code)
+
+    return {
+        "status": "incomplete" if unchecked else "complete",
+        "matches": [item for item in findings.values() if not item["condition"]],
+        "needs_review": [item for item in findings.values() if item["condition"]],
+        "unchecked": unchecked,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 if __name__ == "__main__":
