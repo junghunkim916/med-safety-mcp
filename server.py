@@ -98,7 +98,7 @@ def check_medications(agent_json: str, as_of: str = "") -> dict:
 
 
 
-def _dur_rows(item_seq: str, deadline: float):
+def _dur_rows(item_seq: str, deadline: float, url: str = DUR_URL):
     page = 1
     seen = 0
 
@@ -108,7 +108,7 @@ def _dur_rows(item_seq: str, deadline: float):
             raise TimeoutError("DUR 조회 시간 초과")
 
         response = requests.get(
-            DUR_URL,
+            url,
             params={
                 "serviceKey": KEY,
                 "itemSeq": item_seq,
@@ -193,6 +193,108 @@ def dur_check(item_seqs: list[str]) -> dict:
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
 
+
+PATIENT_DUR_ENDPOINTS = {
+    "elderly_caution": "getOdsnAtentInfoList03",
+    "age_contraindication": "getSpcifyAgrdeTabooInfoList03",
+    "pregnancy_contraindication": "getPwnmTabooInfoList03",
+}
+
+
+def _age_applies(reason: str, age: int | None) -> bool | None:
+    if age is None:
+        return None
+
+    rule = re.fullmatch(
+        r"(?:만\s*)?(\d{1,3})\s*세\s*(미만|이하|이상|초과)",
+        reason,
+    )
+    if not rule:
+        return None
+
+    cutoff, operator = int(rule[1]), rule[2]
+    return {
+        "미만": age < cutoff,
+        "이하": age <= cutoff,
+        "이상": age >= cutoff,
+        "초과": age > cutoff,
+    }[operator]
+
+
+@mcp.tool()
+def dur_patient_check(
+    item_seqs: list[str],
+    patient_age: int | None = None,
+    pregnant: bool | None = None,
+) -> dict:
+    """확정 품목의 노인주의·특정연령대금기·임부금기를 조회한다.
+
+    item_seqs는 check_medications가 반환한 확정 품목코드 목록이다.
+    환자의 만 나이와 임신 여부는 확인된 값만 넣는다.
+    나이 0은 기존 입력 규칙에 따라 불명으로 처리한다.
+    needs_review는 적용 조건 확인이 필요한 기록이다.
+    unchecked는 조회를 마치지 못한 항목이다.
+    """
+    codes = list(dict.fromkeys(code.strip() for code in item_seqs))
+    if not codes or any(not re.fullmatch(r"[0-9]{9}", code) for code in codes):
+        return {"status": "invalid_input", "error": "확정된 9자리 품목코드가 필요합니다."}
+    if patient_age is not None and not 0 <= patient_age <= 130:
+        return {"status": "invalid_input", "error": "확인된 만 나이를 입력해 주세요."}
+    if not KEY:
+        return {"status": "lookup_failed", "error": "DATA_GO_KR_KEY가 없습니다."}
+
+    age = patient_age or None
+    applicable = {
+        "elderly_caution": None if age is None else age >= 65,
+        "age_contraindication": None,
+        "pregnancy_contraindication": pregnant,
+    }
+    skipped = [category for category, applies in applicable.items() if applies is False]
+    matches, needs_review, unchecked = [], [], []
+    deadline = time.monotonic() + 22
+    base_url = DUR_URL.rsplit("/", 1)[0]
+
+    for code in codes:
+        for category, operation in PATIENT_DUR_ENDPOINTS.items():
+            if category in skipped:
+                continue
+
+            identity = {"item_seq": code, "category": category}
+            try:
+                for row in _dur_rows(code, deadline, f"{base_url}/{operation}"):
+                    reason = str(row.get("PROHBT_CONTENT") or "").strip()
+                    condition = str(row.get("REMARK") or "").strip()
+                    applies = applicable[category]
+                    if category == "age_contraindication":
+                        applies = _age_applies(reason, age)
+                    if applies is False and not condition:
+                        continue
+
+                    finding = {
+                        **identity,
+                        "reason": reason,
+                        "condition": condition,
+                        "notification_date": str(
+                            row.get("NOTIFICATION_DATE") or ""
+                        ).strip(),
+                    }
+                    if applies is True and not condition and (reason or category == "elderly_caution"):
+                        target = matches
+                    else:
+                        target = needs_review
+                    if finding not in target:
+                        target.append(finding)
+            except (requests.RequestException, TimeoutError, KeyError, TypeError, ValueError):
+                unchecked.append(identity)
+
+    return {
+        "status": "incomplete" if unchecked else "complete",
+        "matches": matches,
+        "needs_review": needs_review,
+        "unchecked": unchecked,
+        "skipped": skipped,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
